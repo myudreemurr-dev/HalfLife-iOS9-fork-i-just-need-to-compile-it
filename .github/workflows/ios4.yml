@@ -10,8 +10,25 @@ jobs:
         with:
           submodules: recursive
 
+      # no Homebrew builds: cmake is preinstalled, codesign stands in for ldid
       - name: Outils
-        run: brew install cmake ninja ldid
+        run: |
+          cmake --version
+          command -v ninja || brew install ninja
+          mkdir -p "$HOME/bin"
+          cat > "$HOME/bin/ldid" <<'SHIM'
+          #!/bin/bash
+          # ad-hoc SHA-1 + SHA-256 signature; signs a copy so codesign ignores the .app bundle
+          set -e
+          f="${@: -1}"
+          d=$(mktemp -d)
+          cp "$f" "$d/bin"
+          codesign -f -s - --digest-algorithm=sha1,sha256 "$d/bin"
+          cp "$d/bin" "$f"
+          rm -rf "$d"
+          SHIM
+          chmod +x "$HOME/bin/ldid"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: SDK iOS 9.3
         env:
@@ -50,6 +67,16 @@ jobs:
           python3 -I - "$SRC" <<'PY'
           import sys, pathlib
           src = pathlib.Path(sys.argv[1])
+          # Fix the glShaderSource prototype for the iOS SDK headers.
+          p = src / "src/render/opengles2/SDL_gles2funcs.h"
+          s = p.read_text()
+          old = "SDL_PROC(void, glShaderSource, (GLuint, GLsizei, const char **, const GLint *))"
+          new = "SDL_PROC(void, glShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *))"
+          if old in s:
+              p.write_text(s.replace(old, new, 1))
+          elif new not in s:
+              sys.exit("ios4: SDL glShaderSource prototype not found; refusing to continue")
+
           p = src / "src/video/uikit/SDL_uikitappdelegate.m"
           s = p.read_text()
           if "SDL_UIKitRunApp" not in s:
@@ -219,6 +246,8 @@ jobs:
           {"prepare": prepare, "source": source}[sys.argv[1]]()
           ENDOFSCRIPT
           python3 -I ios4.py prepare
+          # the released SDK lacks liblaunch.tbd (theos/sdks PR 83)
+          echo 'printf "%s\n" "---" "archs: [ armv7, armv7s, arm64 ]" "platform: ios" "install-name: /usr/lib/system/liblaunch.dylib" "current-version: 765.50.8" "compatibility-version: 1" "exports:" "  - archs: [ armv7, armv7s, arm64 ]" "    re-exports: [ /usr/lib/system/libxpc.dylib ]" "..." > "$SDK/usr/lib/system/liblaunch.tbd"' >> make-sdk.sh
 
       - name: Compilation
         run: ./build.sh
