@@ -128,28 +128,49 @@ jobs:
           # and libc++ does not exist before iOS 5; the game only needs these
           CXXRT = '''#include <stdlib.h>
           typedef __SIZE_TYPE__ sz;
-          void *operator new( sz n ) { void *p = malloc( n ? n : 1 ); if( !p ) abort(); return p; }
-          void *operator new[]( sz n ) { return operator new( n ); }
-          void operator delete( void *p ) noexcept { free( p ); }
-          void operator delete[]( void *p ) noexcept { free( p ); }
-          void operator delete( void *p, sz ) noexcept { free( p ); }
-          void operator delete[]( void *p, sz ) noexcept { free( p ); }
+          __attribute__((weak)) void *operator new( sz n ) { void *p = malloc( n ? n : 1 ); if( !p ) abort(); return p; }
+          __attribute__((weak)) void *operator new[]( sz n ) { return operator new( n ); }
+          __attribute__((weak)) void operator delete( void *p ) noexcept { free( p ); }
+          __attribute__((weak)) void operator delete[]( void *p ) noexcept { free( p ); }
+          __attribute__((weak)) void operator delete( void *p, sz ) noexcept { free( p ); }
+          __attribute__((weak)) void operator delete[]( void *p, sz ) noexcept { free( p ); }
           extern "C" void __cxa_pure_virtual( void ) { abort(); }
           '''
 
+          # dynamic_cast (used by VGUI) needs the RTTI part of LLVM's libc++abi,
+          # which iOS 4 does not ship: compile it into the game libraries.
+          TINFO = '''#include <typeinfo>
+          std::type_info::~type_info() {}
+          '''
+          ABORT_MESSAGE = '''extern "C" void abort( void );
+          extern "C" __attribute__((visibility("hidden"))) void abort_message( const char *, ... ) { abort(); }
+          '''
+
           def prepare():
+              pathlib.Path("tinfo.cpp").write_text(TINFO)
+              pathlib.Path("am.cpp").write_text(ABORT_MESSAGE)
               pathlib.Path("cxxrt.cpp").write_text(CXXRT)
               pathlib.Path("build-sdl2.sh").write_text(SDL_SCRIPT)
               edit("build.sh", "[ -d build/SDL2.framework ]", "python3 -I ios4.py source\n[ -d build/SDL2.framework ]")
               edit("build.sh", "|| ./build-sdl2.sh\n", "|| ./build-sdl2.sh\n"
                    'xcrun clang++ --target=armv7-apple-ios -isysroot "$SDK" -mios-version-min=4.3 -marm -O2 '
                    '-nostdinc++ -fno-rtti -fno-exceptions -c cxxrt.cpp -o build/cxxrt.o\n'
-                   'export CXXRT="$TOP/build/cxxrt.o"\n')
+                   'export CXXRT="$TOP/build/cxxrt.o"\n'
+                   '[ -d src/llvm ] || git clone -q --depth 1 --filter=blob:none --sparse -b llvmorg-17.0.6 https://github.com/llvm/llvm-project.git src/llvm\n'
+                   'git -C src/llvm sparse-checkout set libcxxabi\n'
+                   'ABI="$TOP/src/llvm/libcxxabi"\n'
+                   'RTTI=""\n'
+                   'for f in "$ABI/src/private_typeinfo.cpp" tinfo.cpp am.cpp; do\n'
+                   '  o="$TOP/build/$(basename "$f" .cpp).o"\n'
+                   '  xcrun clang++ --target=armv7-apple-ios -isysroot "$SDK" -mios-version-min=4.3 -marm -O2 '
+                   '-stdlib=libc++ -std=c++17 -fno-exceptions -frtti -I"$ABI/include" -I"$ABI/src" -c "$f" -o "$o"\n'
+                   '  RTTI="$RTTI $o"\n'
+                   'done\n')
               edit("build.sh", "IOS_MIN_VERSION=9.0", "IOS_MIN_VERSION=4.3")
               edit("build.sh", "-DCMAKE_OSX_DEPLOYMENT_TARGET=9.0", "-DCMAKE_OSX_DEPLOYMENT_TARGET=4.3")
               edit("build.sh", '-DCMAKE_CXX_FLAGS=-marm -DCMAKE_BUILD_TYPE=Release\ncmake --build build/hlsdk-armv7',
-                   '-DCMAKE_CXX_FLAGS="-marm -fno-exceptions -fno-rtti -fno-threadsafe-statics" \\\n'
-                   '  -DCMAKE_SHARED_LINKER_FLAGS="-nostdlib++ $CXXRT" -DCMAKE_MODULE_LINKER_FLAGS="-nostdlib++ $CXXRT" \\\n'
+                   '-DCMAKE_CXX_FLAGS="-marm -fno-exceptions -fno-threadsafe-statics" \\\n'
+                   '  -DCMAKE_SHARED_LINKER_FLAGS="-nostdlib++ $CXXRT $RTTI" -DCMAKE_MODULE_LINKER_FLAGS="-nostdlib++ $CXXRT $RTTI" \\\n'
                    '  -DCMAKE_BUILD_TYPE=Release\ncmake --build build/hlsdk-armv7')
               edit("package.sh", "IOS_MIN_VERSION=9.0", "IOS_MIN_VERSION=4.3")
               edit("bundle/Info.plist", "<string>9.0</string>", "<string>4.3</string>")
