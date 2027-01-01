@@ -124,15 +124,32 @@ jobs:
           ldid -S "$FW/SDL2"
           '''
 
+          # no C++ runtime library on purpose: the SDK's libstdc++ stub lacks the ABI symbols
+          # and libc++ does not exist before iOS 5; the game only needs these
+          CXXRT = '''#include <stdlib.h>
+          typedef __SIZE_TYPE__ sz;
+          void *operator new( sz n ) { void *p = malloc( n ? n : 1 ); if( !p ) abort(); return p; }
+          void *operator new[]( sz n ) { return operator new( n ); }
+          void operator delete( void *p ) noexcept { free( p ); }
+          void operator delete[]( void *p ) noexcept { free( p ); }
+          void operator delete( void *p, sz ) noexcept { free( p ); }
+          void operator delete[]( void *p, sz ) noexcept { free( p ); }
+          extern "C" void __cxa_pure_virtual( void ) { abort(); }
+          '''
+
           def prepare():
+              pathlib.Path("cxxrt.cpp").write_text(CXXRT)
               pathlib.Path("build-sdl2.sh").write_text(SDL_SCRIPT)
               edit("build.sh", "[ -d build/SDL2.framework ]", "python3 -I ios4.py source\n[ -d build/SDL2.framework ]")
+              edit("build.sh", "|| ./build-sdl2.sh\n", "|| ./build-sdl2.sh\n"
+                   'xcrun clang++ --target=armv7-apple-ios -isysroot "$SDK" -mios-version-min=4.3 -marm -O2 '
+                   '-nostdinc++ -fno-rtti -fno-exceptions -c cxxrt.cpp -o build/cxxrt.o\n'
+                   'export CXXRT="$TOP/build/cxxrt.o"\n')
               edit("build.sh", "IOS_MIN_VERSION=9.0", "IOS_MIN_VERSION=4.3")
               edit("build.sh", "-DCMAKE_OSX_DEPLOYMENT_TARGET=9.0", "-DCMAKE_OSX_DEPLOYMENT_TARGET=4.3")
-              # no libc++ before iOS 5
               edit("build.sh", '-DCMAKE_CXX_FLAGS=-marm -DCMAKE_BUILD_TYPE=Release\ncmake --build build/hlsdk-armv7',
-                   '-DCMAKE_CXX_FLAGS="-marm -fno-exceptions -fno-rtti" \\\n'
-                   '  -DCMAKE_SHARED_LINKER_FLAGS="-nostdlib++ -lstdc++" -DCMAKE_MODULE_LINKER_FLAGS="-nostdlib++ -lstdc++" \\\n'
+                   '-DCMAKE_CXX_FLAGS="-marm -fno-exceptions -fno-rtti -fno-threadsafe-statics" \\\n'
+                   '  -DCMAKE_SHARED_LINKER_FLAGS="-nostdlib++ $CXXRT" -DCMAKE_MODULE_LINKER_FLAGS="-nostdlib++ $CXXRT" \\\n'
                    '  -DCMAKE_BUILD_TYPE=Release\ncmake --build build/hlsdk-armv7')
               edit("package.sh", "IOS_MIN_VERSION=9.0", "IOS_MIN_VERSION=4.3")
               edit("bundle/Info.plist", "<string>9.0</string>", "<string>4.3</string>")
@@ -172,7 +189,9 @@ jobs:
               edit(x + "engine/wscript", "'GameController', ", "")
               edit(x + "engine/platform/ios/window_insets.m", "#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 110000", "#if 0")
               edit(x + "scripts/waifulib/xcompile.py", "'-mios-version-min=' + self.minver ]\n\t\treturn linkflags",
-                   "'-mios-version-min=' + self.minver, '-nostdlib++', '-lstdc++' ]\n\t\treturn linkflags")
+                   "'-mios-version-min=' + self.minver, '-nostdlib++', os.environ['CXXRT'] ]\n\t\treturn linkflags")
+              edit(x + "scripts/waifulib/xcompile.py", "conf.env.CXXFLAGS += ios.cflags()",
+                   "conf.env.CXXFLAGS += ios.cflags() + ['-fno-rtti', '-fno-exceptions', '-fno-threadsafe-statics']")
 
               # launch dialog without iOS 6/7/8 APIs
               p = pathlib.Path(x + "engine/platform/ios/launchdialog.m")
